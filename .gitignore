@@ -1,0 +1,36 @@
+# 依赖和构建产物
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# 本机配置、密钥、环境变量
+.env
+.env.*
+*.local.*
+*.token
+*.key
+
+# 运行数据：数据库、日志、翻译结果（数据目录由 GT_HOME 指定，不应出现在仓库里）
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.log
+*.jsonl
+/gt-home/
+/tmp/
+
+# 游戏文件：仓库里不放任何游戏的原文、图片和音频
+/games/
+*.rpgproject
+www/
+data/*.json
+!test/fixtures/**/data/*.json
+
+# 编辑器和系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
