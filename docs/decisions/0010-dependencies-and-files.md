@@ -9,6 +9,7 @@
 ## 决定
 
 - 运行依赖只有 `better-sqlite3` 和 `zod`，版本见 `contracts.md` 第 19 节。不引参数解析、HTTP、YAML、分词库。
+- `.npmrc` 写 `ignore-scripts=true`，`package.json` 不写钩子脚本，装完跑一次 `better-sqlite3` 读写烟测。做法见 `contracts.md` 19.1。
 - 配置文件用 JSON。
 - 依赖协议按白名单检查。MPL-2.0 只允许出现在开发依赖里，目前只有 `vite` 带来的 `lightningcss`。
 - 在计划的文件之外增加几个小文件：`clock.ts`、`text/hash.ts`、`engines/rmmz/load.ts`、`engines/rmmz/limits.ts`、`store/runs.ts`，以及 `contracts/` 下按主题拆开的几个类型文件。
@@ -17,6 +18,7 @@
 ## 理由
 
 - 用户要手写的配置只有一处，JSON 不需要多一个依赖。
+- 有锁文件时，`npm ci` 会去编译 `better-sqlite3`，而它的包里本来就有预编译文件。关掉安装脚本后，不装编译工具也能装好，也少一条供应链风险。这个设置同时会跳过本仓库的钩子脚本，而且不提示，所以干脆不写钩子。
 - `lightningcss` 是测试工具的间接依赖，不修改、不分发，MPL-2.0 的要求不会传到本项目。换掉它就得换掉整个测试框架。
 - 哈希、宽度上限、读文件被好几个模块用到，各放一个小文件，比塞进某个提取器里更容易测试，也守得住单文件 400 行的上限。
 - 扫描脚本自己也会公开，把内部词写进去等于公开了它们。

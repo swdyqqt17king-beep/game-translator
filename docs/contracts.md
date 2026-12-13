@@ -83,7 +83,7 @@ export interface ExtractedUnit {
   flags: UnitFlag[];
   /** 所在的指令列表或数据库文件，例如 Map012/ev5/p0、Items */
   container: string;
-  /** 同一组的单元不拆到两个场景：一次 102 的全部选项、数据库的一个条目；对话块自己一组 */
+  /** 同一组的单元不拆到两个场景：一次 102 的全部选项、数据库的一个条目。其他单元各自一组，值是自己的地址 */
   group: string;
   /** 和上一个单元之间有明显的场面变化，适合在这里切开 */
   breakBefore: boolean;
@@ -278,8 +278,14 @@ export interface ProjectPaths {
 /** 令牌只能写"从哪里读"，不能写令牌本身 */
 export type TokenSource = { env: string } | { file: string };
 
+/** 整数微美元 / 百万 token */
+export interface TokenPrice {
+  inputMicrosPerMTok: number;
+  outputMicrosPerMTok: number;
+}
+
 export type Pricing =
-  | { billing: 'metered'; inputMicrosPerMTok: number; outputMicrosPerMTok: number }
+  | ({ billing: 'metered' } & TokenPrice)
   /** 包月或本地模型，不按量计费 */
   | { billing: 'subscription' }
   | { billing: 'unknown' };
@@ -299,6 +305,8 @@ export interface EndpointConfig {
   timeoutMs: number;
   concurrency: number;
   pricing: Pricing;
+  /** 按量兜底单价，只用来算"如果全部改用按量付费要多少钱"，和实际计费无关；null = 未配置 */
+  fallbackPrice: TokenPrice | null;
 }
 
 /** 读进内存以后的形式 */
@@ -387,8 +395,8 @@ export interface RequestItem {
   id: number;
   kind: string;
   speaker?: string;
-  /** 每行最多多少个全角字；不限制时不带这个字段 */
-  max_chars_per_line?: number;
+  /** 每行最大宽度，半角单位，就是单元的 maxWidth；不限制时不带这个字段 */
+  max_width?: number;
   text: string;
 }
 export interface ContextItem {
@@ -433,6 +441,8 @@ export interface RunRecord {
   heartbeatAt: number;
   finishedAt: number | null;
   pid: number;
+  /** 进程启动时间，原样保存系统给的值，只比较相等；读不到是 null */
+  processStart: string | null;
   status: RunStatus;
   stopReason: StopReason | null;
   /** --only 的值；空数组 = 全部 */
@@ -444,6 +454,16 @@ export interface RunRecord {
   /** 不按量计费或价格未知时是 null */
   estimatedCostMicros: number | null;
 }
+
+/**
+ * 正在进行的运行现在怎么样：alive = 进程在、心跳正常；stalled = 进程在、心跳停了（例如电脑睡眠过）；
+ * dead = 进程已经不在。alive、stalled 都算"正在翻译"
+ */
+export type RunHealth = 'alive' | 'stalled' | 'dead';
+
+/** 读某个进程号的情况。unknown = 进程在，但读不到启动时间 */
+export type ProcessState = { state: 'absent' } | { state: 'running'; start: string } | { state: 'unknown' };
+export type ProbeProcess = (pid: number) => ProcessState;
 
 /** 一次场景请求。HTTP 层的重试算在同一条里 */
 export interface AttemptRecord {
@@ -465,7 +485,7 @@ export interface AttemptRecord {
   durationMs: number | null;
 }
 
-export type NewRun = Omit<RunRecord, 'id' | 'heartbeatAt' | 'finishedAt' | 'status' | 'stopReason'>;
+export type NewRun = Omit<RunRecord, 'id' | 'heartbeatAt' | 'finishedAt' | 'pid' | 'processStart' | 'status' | 'stopReason'>;
 export type AttemptFinish = Pick<AttemptRecord, 'errorKind' | 'detail' | 'httpTries' | 'servedModel' | 'usage' | 'costMicros'> & {
   outcome: CompletionOutcome;
   finishedAt: number;
@@ -535,7 +555,9 @@ export interface ProjectStore {
   /** 只填 target 为 null 的 auto 术语；填了返回 true */
   fillTerm(source: string, target: string, now: number): boolean;
 
-  /** 已有别的进程在翻译时抛 ProjectBusyError；顺便把中断的旧运行收尾 */
+  /** 没有 status 为 running 的运行时是 null。只读，规则见第 4.3 节 */
+  runHealth(now: number): RunHealth | null;
+  /** 正在翻译时抛 ProjectBusyError；旧运行是 dead 时先把它收尾 */
   startRun(run: NewRun): RunRecord;
   heartbeat(runId: number, now: number): void;
   finishRun(runId: number, status: Exclude<RunStatus, 'running'>, stopReason: StopReason | null, now: number): RunRecord;
@@ -548,7 +570,7 @@ export interface ProjectStore {
   /** 最近 limit 次 ok 请求的耗时，给估算用 */
   recentDurations(limit: number): number[];
 
-  /** gt validate 用：不涉及请求，只改单元和问题 */
+  /** gt validate 用：不涉及请求，只改单元和问题。正在翻译时抛 ProjectBusyError */
   applyOutcomes(units: UnitOutcome[], now: number): void;
   /** validation_failed、refused 改回 pending，attempts 归零，问题先留着；返回条数 */
   resetFailed(only: string[], now: number): number;
@@ -565,7 +587,7 @@ export interface ProjectStore {
 ```ts
 // src/contracts/output.ts
 // 估算、导出文件、命令行输出、退出码。
-import type { ExtractChange, RunRecord, RunTotals } from './store.ts';
+import type { ExtractChange, RunHealth, RunRecord, RunTotals } from './store.ts';
 import type { ExtractReport, Issue, UnitKind, UnitStatus } from './units.ts';
 
 export interface Estimate {
@@ -578,6 +600,8 @@ export interface Estimate {
   billing: 'metered' | 'subscription' | 'unknown';
   /** 只有 metered 有 */
   costMicros: number | null;
+  /** 按量兜底费用：同样的 token 按 fallbackPrice 算；没配置是 null */
+  fallbackCostMicros: number | null;
   seconds: number;
   /** history = 用了这个项目以前的实际耗时；default = 每次 60 秒 */
   secondsBasis: 'history' | 'default';
@@ -625,6 +649,8 @@ export interface StatusReport {
   /** 有未解决问题的单元数 */
   openIssues: number;
   lastRun: (RunRecord & { totals: RunTotals }) | null;
+  /** 没有正在进行的运行时是 null；stalled 时要标明心跳停止 */
+  runHealth: RunHealth | null;
   extract: ExtractReport | null;
 }
 
@@ -730,7 +756,8 @@ export interface LineLimits {
 | `endpoint.temperature`、`endpoint.maxTokens` | `null` | `null` = 请求里不带 |
 | `endpoint.timeoutSeconds` | `600` | 1～3600。内存里换成 `timeoutMs` |
 | `endpoint.concurrency` | `2` | 1～16 |
-| `endpoint.pricing` | `{ "billing": "unknown" }` | `{ "billing": "subscription" }`，或 `{ "billing": "metered", "inputUsdPerMTok": 2, "outputUsdPerMTok": 8 }`。单位是美元 / 百万 token，读进内存后是 `Math.round(美元 * 1000000)` 微美元 |
+| `endpoint.pricing` | `{ "billing": "unknown" }` | `{ "billing": "subscription" }`，或 `{ "billing": "metered", "inputUsdPerMTok": 2, "outputUsdPerMTok": 8 }`。单位是美元 / 百万 token，读进内存后是 `Math.round(美元 * 1000000)`，整数微美元 |
+| `endpoint.fallbackPrice` | `null` | 可选。按量兜底单价，写法 `{ "inputUsdPerMTok": 2, "outputUsdPerMTok": 8 }`，换算同上。只用来回答"如果全部改用按量付费的服务要多少钱"，不影响请求和实际费用，也不代表任何一家服务 |
 
 令牌在 `translate` 开始时读一次：环境变量没设、文件不存在或内容为空都报错（退出码 2），只写变量名或文件名，不写内容。文件内容去掉首尾空白。令牌不进数据库、日志、报错、`--json` 输出和导出文件。
 
@@ -749,7 +776,8 @@ export interface LineLimits {
     "maxTokens": null,
     "timeoutSeconds": 600,
     "concurrency": 2,
-    "pricing": { "billing": "subscription" }
+    "pricing": { "billing": "subscription" },
+    "fallbackPrice": { "inputUsdPerMTok": 2, "outputUsdPerMTok": 8 }
   }
 }
 ```
@@ -769,6 +797,8 @@ export interface LineLimits {
   }
 }
 ```
+
+样例里的单价是编的数字，只说明写法。
 
 ## 3. 地址、行号和哈希
 
@@ -916,6 +946,7 @@ CREATE TABLE runs (
   heartbeat_at             INTEGER NOT NULL,
   finished_at              INTEGER,
   pid                      INTEGER NOT NULL,
+  process_start            TEXT,                  -- 进程启动时间，只比较相等；NULL = 读不到
   status                   TEXT NOT NULL CHECK (status IN ('running','completed','stopped','interrupted')),
   stop_reason              TEXT CHECK (stop_reason IN ('disabled','quota_exhausted','auth','not_found','service_unavailable','user_cancelled')),
   only_json                TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(only_json)),
@@ -991,9 +1022,24 @@ stateDiagram-v2
 
 **没有"翻译中"状态。** 单元只在拿到结果的那个事务里改变，所以进程随时被杀掉都不会留下半成品。恢复办法：
 
-1. `startRun` 在 `BEGIN IMMEDIATE` 里找 `status = 'running'` 的旧运行。进程还在，并且 `now - heartbeat_at < 120 秒`：抛 `ProjectBusyError`（退出码 4）。否则把它改成 `interrupted`，把它名下 `outcome IS NULL` 的请求改成 `interrupted`，`finished_at` 写当前时间，`detail` 写"进程中断"。
+1. `startRun` 在 `BEGIN IMMEDIATE` 里找 `status = 'running'` 的旧运行，按下面的"运行锁"判断。还占着锁：抛 `ProjectBusyError`（退出码 4）。已经 `dead`：把它改成 `interrupted`，把它名下 `outcome IS NULL` 的请求改成 `interrupted`，`finished_at` 写当前时间，`detail` 写"进程中断"，再登记新的运行。
 2. 然后照常取 `status = 'pending'` 的单元。已翻的不再发送，译文和 `attempts` 不变。
 3. 中断时正在进行的单元还是 `pending`，`attempts` 是上一次落库的值；中断的那次请求不计入 `attempts`。例如已经校验失败过 1 次再中断，重启后最多还能请求 2 次。
+
+**运行锁**：`status = 'running'` 的那一行就是锁，**只看原来的进程还在不在，不看心跳**。`startRun` 时记下自己的进程号和进程启动时间，之后用 `probe(pid)` 查：
+
+| `probe(pid)` | 和记下的启动时间 | 心跳 | 结果 | 锁 |
+|---|---|---|---|---|
+| `absent` | — | — | `dead` | 放开，旧运行收成 `interrupted` |
+| `running` | 不一样（进程号被别的程序用了） | — | `dead` | 同上 |
+| `running` | 一样 | 120 秒以内 | `alive` | 留着 |
+| `running` | 一样 | 超过 120 秒 | `stalled` | **留着**，等这个进程退出 |
+| `unknown`，或者记下的是 `null` 而进程号还在 | 比不了 | 按上面两行 | `alive` 或 `stalled` | 留着 |
+
+- 电脑睡眠再醒来时，心跳是旧的但进程还在，它会接着翻译，所以不能放开锁。拿不准时也留着：宁可让使用者先关掉旧进程，也不能让两个进程同时写。
+- 心跳只用来显示。`gt status` 在 `stalled` 时写"心跳停止：进程 <进程号> 还在，但已经 n 秒没有动静；要重新开始，先结束这个进程"，`ProjectBusyError` 的说明也带进程号。`dead` 时写"进程已经不在，下次翻译会从中断处继续"。
+- `applyExtraction`、`applyOutcomes` 用同一个判断：`alive`、`stalled` 时抛 `ProjectBusyError`，`dead` 时先收尾再做。
+- `probe` 从参数传入（`openStore`），默认用 `probeProcess`：先 `process.kill(pid, 0)`，报 `ESRCH` 是 `absent`；再读启动时间。Windows 用完整路径的 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` 读 `(Get-Process -Id <pid>).StartTime.ToFileTimeUtc()`；Linux 读 `/proc/<pid>/stat` 第 22 项；其他系统，或者读取失败，是 `unknown`。读一次约 0.3 秒，只在 `startRun` 记自己和查旧运行时用。
 
 ### 4.4 重新提取（`applyExtraction`）
 
@@ -1144,7 +1190,7 @@ boxWidth = uiAreaWidth − 8
 **说话人怎么翻译**：
 
 - 对话单元的 `speaker` 存原文（含控制码）。从第一行认出来的加标记 `speaker_line`。
-- 每个不同的说话人原文一个 `speaker` 单元，地址 `Speaker/<哈希>`，只翻译一次。`maxWidth` 用没有脸图的对话上限。
+- 每个不同的说话人原文一个 `speaker` 单元，地址 `Speaker/<哈希>`，只翻译一次。每个说话人单元**自己一组**，`group` 就是它的地址，所以人多时照常按 40 行分成几个场景。`maxWidth` 用没有脸图的对话上限。
 - 去码后为空、只由控制码组成的说话人（`\n[1]`）不产生 `speaker` 单元：名字来自 `Actors/<n>/name`。发给模型时换成这个角色的名字。
 
 ### 6.4 数据库和系统用语
@@ -1160,7 +1206,7 @@ boxWidth = uiAreaWidth − 8
 | `States` | `name` → name；`message1`～`message4` → message |
 | `Enemies` | `name` → name |
 
-`System.json`，类型都是 `system`，每个单元自己一组：
+`System.json`，类型都是 `system`，每个单元自己一组（`group` 是它的地址）：
 
 | 字段 | 地址 |
 |---|---|
@@ -1259,13 +1305,13 @@ boxWidth = uiAreaWidth − 8
       "id": 1,
       "kind": "dialogue",
       "speaker": "星灯りの案内人",
-      "max_chars_per_line": 30,
+      "max_width": 60,
       "text": "「⟦1⟧青い時計⟦2⟧を探そう。」"
     },
     {
       "id": 2,
       "kind": "choice",
-      "max_chars_per_line": 29,
+      "max_width": 59,
       "text": "時計塔へ行く"
     }
   ],
@@ -1273,11 +1319,11 @@ boxWidth = uiAreaWidth − 8
 }
 ```
 
-- `id` 在每次请求里从 1 连续编号；调用方记住编号和地址的对应关系。重翻时只带没通过的单元，重新从 1 编号。
-- `max_chars_per_line` = `floor(maxWidth / 2)`；`maxWidth` 是 `null` 时不带。
+- `id` 在每次请求里从 1 连续编号；调用方记住编号和地址的对应关系。重翻时只带没通过的单元，**重新从 1 编号**。
+- `max_width` 就是单元的 `maxWidth`（半角单位，不换算），和第 10 节校验用的是同一个数；`maxWidth` 是 `null` 时不带。
 - `speaker` 是去掉控制码的名字，`\N[n]` 换成角色名；没有说话人时不带这个字段。
 - 正文里的 `\N[n]` 照常是占位符，不换成名字。
-- 重翻时加 `fix`，例如 `[{ "id": 1, "problem": "占位符不对：缺少 ⟦2⟧" }]`。
+- 重翻时加 `fix`，例如 `[{ "id": 1, "problem": "占位符不对：缺少 ⟦2⟧" }]`。**`fix.id` 是这一次请求里的新编号**，和同一次的 `items` 对应，不是上一次的编号。例：上一次的 1、2、3 里只有 3 没通过，这一次它是 `items` 里的 1，`fix.id` 也是 1。
 
 期望的返回：
 
@@ -1301,7 +1347,7 @@ boxWidth = uiAreaWidth − 8
 3. ⟦1⟧ 这样的记号是程序控制码。每个记号在译文里必须正好出现一次，不改、不增、不删，可以随语序移动。
 4. 保留口语、语气和说话人的性格；引号沿用原文的写法。
 5. glossary 里的词必须用给定的译名。
-6. 换行用 \n。有 max_chars_per_line 时，每一行不超过这么多个全角字，两个半角字符算一个；换行位置可以和原文不同。
+6. 换行用 \n。有 max_width 时，每一行的宽度不超过它：全角字和全角标点算 2，半角字符算 1，⟦1⟧ 这样的记号不算。换行位置可以和原文不同。
 7. context_before、context_after 只帮助理解，不要翻译。
 8. 有 fix 时，说明上一次译文有问题，这次要改正。
 9. 如果你不能翻译，直接用一句话说明，不要返回 JSON。
@@ -1411,6 +1457,7 @@ boxWidth = uiAreaWidth − 8
 | 不重试的 | 其他全部，包括 `timeout`、`refused`、`quota_exhausted`、`disabled` |
 | 次数 | 最多再试 2 次，等 1 秒、3 秒 |
 | `Retry-After` | 是秒数时，等待取它和计划等待中较大的，最多 60 秒 |
+| 怎么等 | 一律用注入的 `clock.sleep(ms, signal)`，取消时立刻停；测试用假时钟，不真等 |
 | **`x-should-retry: false`** | **一律不重试**，不管状态码是什么：上游已经重试过了 |
 | `x-should-retry: true` | 不改变上面的规则 |
 
@@ -1436,7 +1483,7 @@ boxWidth = uiAreaWidth − 8
 | 422 `quota_exhausted` | `quota_exhausted` | 0 | 同上 |
 | 502 `upstream_error` | `error` / `server` | 0（有 false 头） | `pending` / `request_error` |
 | 504 `upstream_timeout` | `timeout` | 0 | `pending` / `timeout` |
-| 400 `missing_task` | `error` / `bad_request` | 0 | `pending` / `request_error` |
+| 400 `missing_task`；400 `invalid_request`（例如网关不允许这个任务用指定的模型） | `error` / `bad_request` | 0 | `pending` / `request_error`；连续 3 个场景这样就停止运行 |
 | 404 `model_not_found` | `error` / `not_found` | 0 | 保持 `pending`，不开问题，停止运行 |
 
 **普通 OpenAI 服务**。成功的完整返回，HTTP 200：
@@ -1472,7 +1519,7 @@ boxWidth = uiAreaWidth − 8
 ### 12.1 流程
 
 ```text
-startRun
+startRun（有 --retry-issues 时，登记运行以后再 resetFailed）
 依次做 phase 1、phase 2：
   取这个 phase 里至少有一个 pending 单元、并且符合 --only 的场景，按 ordinal 排队
   最多 concurrency 个场景同时进行，先进先出；一个场景结束才取下一个
@@ -1509,7 +1556,7 @@ finishRun
 
 ### 12.3 中断
 
-第一次 Ctrl+C：中止所有在途请求，`finishRun('interrupted', 'user_cancelled')`，退出码 130。第二次 Ctrl+C 直接退出，由 4.3 的恢复办法收尾。每 30 秒和每次请求结束时更新 `heartbeat_at`。
+第一次 Ctrl+C：中止所有在途请求和等待，`finishRun('interrupted', 'user_cancelled')`，退出码 130。第二次 Ctrl+C 直接退出，由 4.3 的恢复办法收尾。每 30 秒和每次请求结束时更新 `heartbeat_at`；30 秒的间隔用 `clock.sleep`，时间用 `clock.now()`，测试用假时钟，不真等。
 
 ### 12.4 并发
 
@@ -1538,6 +1585,7 @@ finishRun
 - 没有待翻单元时全部是 0。
 - 每次秒数：`recentDurations(20)` 至少有 5 条时取中位数（偶数个取中间两个里大的），换成秒向上取整；否则 60。
 - 费用：`metered` 才算；`subscription` 是 `null`，显示"不按量计费"；`unknown` 是 `null`，显示"没有配置价格"。
+- **按量兜底费用**（`fallbackCostMicros`）：同一个费用式子，单价换成 `fallbackPrice`，同样向上取整。和 `pricing` 是哪一种无关：不按量计费时照样算。没有配置 `fallbackPrice` 时是 `null`，显示"未配置"，不写 0，也不写"不按量计费"。
 - 实际费用用同一个式子，按每次请求的实际 token 算，逐次向上取整再相加。读不到 token 的那次是 `null`，计入 `tokenUnknown`，**不拿估算值顶替，也不当 0**。
 
 例 1：一个场景，一个单元 100 个全角字、没有说话人和占位符，一条前文 20 个全角字：
@@ -1610,7 +1658,7 @@ finishRun
 |---|---|---|---|
 | `gt init <游戏目录>` | `--name <名字>` 默认文件夹名；`--line-width <n>` 默认自动；`--no-speaker-line` 默认关 | 检查游戏目录，建项目和数据库，没有 `config.json` 时写一份默认的。不提取 | 项目名、游戏目录、每行上限、配置文件位置 |
 | `gt extract` | — | 读游戏目录，写数据库 | 各类型单元数、对话行数、新增 / 改变 / 删除 / 沿用、没提取的内容统计 |
-| `gt estimate` | `--only`；`--retry-issues` 默认关 | 估算，不联网，不改数据库 | 场景、请求、输入和输出 token、费用、耗时 |
+| `gt estimate` | `--only`；`--retry-issues` 默认关 | 估算，不联网，不改数据库 | 场景、请求、输入和输出 token、费用、按量兜底费用、耗时 |
 | `gt translate` | `--only`；`--yes` 默认关；`--retry-issues` 默认关；`--concurrency <n>` 默认按配置 | 先打印估算，确认后翻译 | 估算、已翻 / 失败 / 拒答数、实际 token 和费用、停止原因 |
 | `gt validate` | — | 用现在的规则重查 `translated` 和 `manual`。没通过的 `translated` 改成 `validation_failed` 并开问题，译文留在问题里；`manual` 只开问题，状态不变 | 检查数、没通过数 |
 | `gt export` | — | 写 `gt/translations.json` | 文件、条数、缺少数、冲突数 |
@@ -1619,9 +1667,11 @@ finishRun
 
 **确认**：`translate` 打印估算后在 stderr 问 `开始翻译？[y/N]`，只有 `y` 或 `yes`（不分大小写）才开始。没有 `--yes` 时，拒绝、直接回车、stdin 不是终端、用了 `--json`，都不发任何请求，退出码 7。`--yes` 只跳过这个问题，其他检查照做。待翻数为 0 时不问，直接结束，退出码 0（没有未解决的问题）或 5。
 
+同一个项目正在翻译时（`runHealth` 是 `alive` 或 `stalled`），不打印估算也不问，直接报错，退出码 4。
+
 `--retry-issues` 在**确认以后**才把 `validation_failed` 和 `refused` 改回 `pending`。
 
-费用显示：`$0.0048`（微美元换算，四位小数，大于 0 又不足 0.0001 时显示 `<$0.0001`）、`不按量计费`、`没有配置价格`；有读不到 token 的请求时加一句"另有 n 次读不到 token，没有计入"。
+按量兜底费用显示金额，或者`未配置`。费用显示：`$0.0048`（微美元换算，四位小数，大于 0 又不足 0.0001 时显示 `<$0.0001`）、`不按量计费`、`没有配置价格`；有读不到 token 的请求时加一句"另有 n 次读不到 token，没有计入"。
 
 文字输出例子（`gt estimate --only Map012`）：
 
@@ -1629,6 +1679,7 @@ finishRun
 场景 12，单元 148，请求约 14 次
 输入约 21000 token，输出约 4200 token
 费用：不按量计费
+按量兜底费用：约 $0.0756
 耗时：约 7 分钟（按每次 60 秒、并发 2）
 ```
 
@@ -1640,7 +1691,7 @@ finishRun
 | 1 | `internal` | 程序自己的错误 |
 | 2 | `usage` | 缺参数、参数不认识或取值不对、`config.json` 不合法、`baseUrl` 没填、令牌读不到、没说清用哪个项目 |
 | 3 | `project` | 游戏目录不存在或不是 MZ、数据文件坏了、项目不存在、`init` 的项目已存在、数据库版本太新、还没 `extract` |
-| 4 | `busy` | 同一个项目正在翻译（`translate`、`extract`、`validate` 会检查） |
+| 4 | `busy` | 同一个项目正在翻译，包括心跳停了但进程还在的（`translate`、`extract`、`validate` 会检查） |
 | 5 | `issues` | 命令做完了，但有未解决的问题：`translate` 范围内还有；`validate` 有没通过的 |
 | 6 | `service` | `translate` 中途停止：停用、额度用完、认证失败、模型不存在、连续失败 |
 | 7 | `notConfirmed` | 没有确认，没开始翻译 |
@@ -1778,7 +1829,11 @@ lint 的代码规模规则：`max-lines` 400、`max-lines-per-function` 60，测
 | 费用 | 按量付费写金额；不按量写"不按量计费"；价格未知写"未知"，不写 0 |
 | 拒答率 | `refused` 单元数 ÷ 处理过的单元数（`translated` + `validation_failed` + `refused`） |
 | 校验失败率 | `validation_failed` ÷ 同一个分母 |
-| 整部估算 | 按试跑校准后的系数重算全部待翻单元 |
+| 整部 token | 输入、输出各算：`ceil(A × 试跑实际 ÷ 试跑估算)`。A 是试跑前不带 `--only` 的 `gt estimate` 结果，试跑估算是 `gt translate --only …` 打印的估算。读不到 token 的请求数大于 0 时不校准，直接用 A，并写明"未校准" |
+| 整部费用 | 整部 token 按 `pricing` 算，口径同上面的"费用" |
+| **按量兜底费用** | 整部 token 按 `fallbackPrice` 算：`ceil((输入 × 输入单价 + 输出 × 输出单价) ÷ 1000000)` 微美元，同第 13 节。不管试跑用的服务怎么计费，这一项都要有。没配单价写"未配置"，不写 0，不写"不按量计费" |
+
+例：A 是输入 1000000、输出 250000；试跑估算 20000 / 5000，实际 24000 / 6000。整部 token 是 1200000 / 300000；兜底单价 2 美元和 8 美元时，按量兜底费用 = (1200000 × 2000000 + 300000 × 8000000) ÷ 1000000 = 4800000 微美元，即 $4.8000。
 
 ## 18. 每个文件导出什么
 
@@ -1791,8 +1846,8 @@ lint 的代码规模规则：`max-lines` 400、`max-lines-per-function` 60，测
 | `config.ts` | 02 | `loadConfig(file): GtConfig`；`writeDefaultConfig(file): boolean`（已存在返回 `false`）；`readToken(source, configFile, env): string \| null`；`ConfigError` |
 | `clock.ts` | 02 | `systemClock: Clock` |
 | `store/db.ts` | 03 | `openDatabase(file, now): Database`（打开并迁移）；`migrate(db, migrations, now): void` |
-| `store/units.ts` | 03 | `openStore(file, { clock, pid, isAlive }): ProjectStore`；`ProjectBusyError` |
-| `store/runs.ts` | 03 | 运行和请求记录的读写，由 `units.ts` 组合进 `ProjectStore` |
+| `store/units.ts` | 03 | `openStore(file, { clock, pid, probe: ProbeProcess }): ProjectStore`；`ProjectBusyError` |
+| `store/runs.ts` | 03 | `probeProcess: ProbeProcess`；运行锁、运行和请求记录的读写，由 `units.ts` 组合进 `ProjectStore` |
 | `text/hash.ts` | 05 | `hashText(text): string` |
 | `text/placeholders.ts` | 05 | `mask(source, kind, names): { masked, placeholders }`，`names = { actors: Map<number, string>; currency: string }`；`restore(text, placeholders): string`；`stripCodes(source): string`；`stripPlaceholders(masked): string` |
 | `text/width.ts` | 05 | `textWidth(text): number`；`lineWidths(masked, placeholders): number[]`；`countChars(masked): { wide, narrow, placeholders }` |
@@ -1809,7 +1864,7 @@ lint 的代码规模规则：`max-lines` 400、`max-lines-per-function` 60，测
 | `pipeline/validate.ts` | 11 | `validateTranslation(unit: Pick<UnitRecord, 'kind' \| 'masked' \| 'placeholders' \| 'maxWidth'>, text): { problem: ValidationProblem; detail: string } \| null` |
 | `pipeline/translate.ts` | 12 | `runTranslation({ store, client, clock, run, pricing, signal, onProgress }): Promise<RunRecord>` |
 | `pipeline/issues.ts` | 12 | `unitOutcome(unit, result): UnitOutcome`（12.1 的表）；`problemText(problem, detail): string`（给 `fix` 和问题列表用） |
-| `pipeline/estimate.ts` | 13 | `estimate(store, { only, retryIssues, concurrency, pricing }): Estimate`；`costMicros(usage, pricing): number \| null` |
+| `pipeline/estimate.ts` | 13 | `estimate(store, { only, retryIssues, concurrency, pricing, fallbackPrice }): Estimate`；`costMicros(usage, price: TokenPrice \| null): number \| null` |
 | `export/translations.ts` | 14 | `buildTranslations(units, now): { file: TranslationsFile; missing: number; hashConflicts: number }`；`writeTranslations(gameDir, file): string`；`assertExportTarget(gameDir, file): void`；`ExportTargetError` |
 | `cli/main.ts`、`cli/commands.ts` | 15 | `runCli(argv, io): Promise<ExitCode>`，`io = { env, cwd, stdin, stdout, stderr, clock, fetch }` |
 
@@ -1848,11 +1903,24 @@ contracts、text ← export
 - `typescript` 不升到 7：`typescript-eslint` 8.75 要求低于 6.1。
 - 参数解析用 `node:util`，HTTP 用自带的 `fetch` 和 `node:http`，哈希用 `node:crypto`，不另引库。
 
+### 19.1 安装约定（P2b1-01）
+
+- **仓库根目录的 `.npmrc` 必须有 `ignore-scripts=true`**：安装时不运行任何依赖包的安装脚本，直接用包里自带的预编译文件。没有这一行时，有锁文件的 `npm ci` 会去编译 `better-sqlite3`，没装编译工具的电脑上会安装失败。
+- **`package.json` 不写钩子脚本**：`preinstall`、`postinstall`、`prepare`、`pretest`、`posttest` 以及其他 `pre…`、`post…` 都不写。上面的设置会让它们不运行，而且不报错。需要的步骤写成显式命令，例如 `npm run verify`，由它依次调用每一步。
+- 以后有依赖确实需要运行安装脚本时，用一条显式命令单独运行那个包的，不去掉这个设置。
+- **烟测**：在干净目录里 `npm ci` 以后，在仓库根目录运行下面的命令，期望输出 `SQLITE 42`，退出码 0：
+
+  ```bash
+  node -e "const D=require('better-sqlite3');const d=new D(':memory:');d.exec('create table t(a)');d.prepare('insert into t values (?)').run(42);console.log('SQLITE',d.prepare('select a from t').get().a)"
+  ```
+
+- 升级 Node 或 `better-sqlite3` 时重跑烟测；包里没有对应版本的预编译文件，就先不升级。
+
 ## 20. 每张卡对应哪些约定
 
 | 卡 | 用到的章节 |
 |---|---|
-| P2b1-01 骨架 | 1 全部、17.1（lint 规则）、19 |
+| P2b1-01 骨架 | 1 全部、17.1（lint 规则）、19（含 19.1 安装约定） |
 | P2b1-02 路径和配置 | 1.3、2、18 |
 | P2b1-03 项目数据库 | 1.1、1.5、4 |
 | P2b1-04 合成测试游戏 | 1.7、5.1、6、7 |
@@ -1864,7 +1932,7 @@ contracts、text ← export
 | P2b1-10 提示词和解析 | 1.2、1.4、8.2、8.3、9 |
 | P2b1-11 校验 | 1.2、5.2、5.3、10 |
 | P2b1-12 翻译调度 | 1.5、4.3、8、9、10、11.2、12 |
-| P2b1-13 估算 | 1.2、1.6、13 |
+| P2b1-13 估算 | 1.2、1.3（单价）、1.6、13 |
 | P2b1-14 导出 | 1.6、3、5.1、14 |
 | P2b1-15 命令行 | 1.6、2、15、18 |
 | P2b1-16 回归和开源检查 | 17.1、19 |
